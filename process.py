@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import tempfile
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -269,33 +270,41 @@ def find_latest_product(user: str, password: str) -> tuple[Any, datetime]:
 
 
 def download_native_file(product: Any, workdir: Path) -> Path:
-    entries = list(product.entries)
-    native_entries = [str(entry) for entry in entries if str(entry).lower().endswith((".nat", ".nat.bz2"))]
-    if not native_entries:
-        raise RuntimeError(
-            "The selected HRSEVIRI product does not expose a .nat entry. "
-            f"Available entries: {entries[:12]!r}"
-        )
-    entry = native_entries[0]
-    safe_name = Path(urlparse(entry).path).name or "hrseviri.nat"
-    if safe_name.endswith(".nat.bz2"):
-        final_path = workdir / safe_name[:-4]
-        compressed_path = workdir / safe_name
-    else:
-        final_path = workdir / safe_name
-        compressed_path = final_path
-
-    LOG.info("Downloading native SEVIRI entry: %s", entry)
-    with product.open(entry=entry) as source, compressed_path.open("wb") as destination:
+    archive_path = workdir / "product.zip"
+    LOG.info("Downloading full product archive: %s", product)
+    with product.open() as source, archive_path.open("wb") as destination:
         shutil.copyfileobj(source, destination)
 
-    if compressed_path.suffix == ".bz2":
-        with bz2.open(compressed_path, "rb") as source, final_path.open("wb") as destination:
+    if not archive_path.is_file() or archive_path.stat().st_size < 1024:
+        raise RuntimeError("The downloaded product archive is empty or incomplete")
+
+    if zipfile.is_zipfile(archive_path):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            zf.extractall(workdir)
+        archive_path.unlink(missing_ok=True)
+    else:
+        # На случай если EUMETSAT отдал напрямую несжатый .nat
+        direct_nat = workdir / "hrseviri.nat"
+        archive_path.rename(direct_nat)
+
+    # Распаковываем .nat.bz2, если внутри архива файл был дополнительно сжат
+    for bz2_file in workdir.rglob("*.nat.bz2"):
+        unpacked = bz2_file.with_suffix("")
+        with bz2.open(bz2_file, "rb") as source, unpacked.open("wb") as destination:
             shutil.copyfileobj(source, destination)
-        compressed_path.unlink(missing_ok=True)
-    if not final_path.is_file() or final_path.stat().st_size < 1024:
-        raise RuntimeError("The downloaded native SEVIRI file is empty or incomplete")
+        bz2_file.unlink(missing_ok=True)
+
+    nat_files = list(workdir.rglob("*.nat"))
+    if not nat_files:
+        raise RuntimeError("No .nat file found after extracting the product archive")
+
+    final_path = nat_files[0]
+    if final_path.stat().st_size < 1024:
+        raise RuntimeError("The extracted native SEVIRI file is empty or incomplete")
+
+    LOG.info("Extracted native file: %s (%.1f MiB)", final_path.name, final_path.stat().st_size / (1024 * 1024))
     return final_path
+
 
 
 def render_scan(native_file: Path, scan_time: datetime, palette: list[tuple[float, tuple[int, int, int]]], output: Path) -> tuple[list[float], int, int, bool]:
