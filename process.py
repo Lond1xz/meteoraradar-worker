@@ -45,9 +45,9 @@ OUTPUT_RESOLUTION_M = 1500
 S3_PREFIX = "irvis"
 MANIFEST_KEY = f"{S3_PREFIX}/manifest.json"
 FRAME_PREFIX = f"{S3_PREFIX}/frames/"
-FRAME_RETENTION_MINUTES = 75
-MANIFEST_WINDOW_MINUTES = 60
-MAX_PRODUCT_AGE_MINUTES = 75
+FRAME_RETENTION_MINUTES = 180
+MANIFEST_WINDOW_MINUTES = 150
+MAX_PRODUCT_AGE_MINUTES = 180
 
 
 def utc_now() -> datetime:
@@ -248,25 +248,30 @@ def find_latest_product(user: str, password: str) -> tuple[Any, datetime]:
     datastore = eumdac.DataStore(token)
     collection = datastore.get_collection(COLLECTION_ID)
     now = utc_now()
-    # Search far enough back to handle delayed publication, then select the
-    # newest actual sensing time locally instead of relying on API sort order.
     products = list(collection.search(
-        dtstart=(now - timedelta(hours=3)).replace(tzinfo=None),
+        dtstart=(now - timedelta(hours=4)).replace(tzinfo=None),
         dtend=now.replace(tzinfo=None),
     ))
     candidates = [(product, product_sensing_time(product)) for product in products]
     candidates = [(product, scan_time) for product, scan_time in candidates if scan_time]
     if not candidates:
-        raise RuntimeError("EUMETSAT returned no HRSEVIRI products with a sensing time in the last 3 hours")
-    product, scan_time = max(candidates, key=lambda pair: pair[1])
-    age_minutes = (now - scan_time).total_seconds() / 60.0
-    if age_minutes > MAX_PRODUCT_AGE_MINUTES:
-        raise RuntimeError(
-            f"Latest HRSEVIRI scan is {age_minutes:.1f} minutes old; "
-            f"refusing to publish stale data (limit {MAX_PRODUCT_AGE_MINUTES} min)"
-        )
-    LOG.info("Selected product %s; sensing start %s (age %.1f min)", product, scan_time.isoformat(), age_minutes)
-    return product, scan_time
+        raise RuntimeError("EUMETSAT returned no HRSEVIRI products with a sensing time in the last 4 hours")
+
+    candidates.sort(key=lambda pair: pair[1], reverse=True)
+
+    for product, scan_time in candidates:
+        age_minutes = (now - scan_time).total_seconds() / 60.0
+        if age_minutes > MAX_PRODUCT_AGE_MINUTES:
+            continue
+        try:
+            with product.open() as test_stream:
+                test_stream.read(16)
+            LOG.info("Selected accessible product %s; sensing start %s (age %.1f min)", product, scan_time.isoformat(), age_minutes)
+            return product, scan_time
+        except Exception as exc:
+            LOG.warning("Product %s (age %.1f min) not accessible yet (%s), trying older scan...", product, age_minutes, exc)
+
+    raise RuntimeError("No accessible HRSEVIRI scan found within the last 3 hours")
 
 
 def download_native_file(product: Any, workdir: Path) -> Path:
