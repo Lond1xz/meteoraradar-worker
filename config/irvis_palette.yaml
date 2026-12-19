@@ -1,0 +1,39 @@
+# IR+VIS Super HD custom colour lookup table.
+# Temperature is in degrees Celsius. Entries are linearly interpolated.
+# Keep this palette in sync with IRVIS_PALETTE in the main site's index.html.
+name: IR+VIS Super HD
+units: "°C"
+minimum_temperature_c: -80
+maximum_temperature_c: -20
+transparent_above_c: -20
+stops:
+  - temperature_c: -20
+    color: "#45bfff"
+  - temperature_c: -25
+    color: "#178ef4"
+  - temperature_c: -30
+    color: "#155fd2"
+  - temperature_c: -35
+    color: "#13cbd2"
+  - temperature_c: -40
+    color: "#00b98d"
+  - temperature_c: -45
+    color: "#18a64d"
+  - temperature_c: -50
+    color: "#f2df35"
+  - temperature_c: -55
+    color: "#ff9b24"
+  - temperature_c: -58
+    color: "#f45c27"
+  - temperature_c: -60
+    color: "#ed2c38"
+  - temperature_c: -64
+    color: "#d71578"
+  - temperature_c: -68
+    color: "#a925a4"
+  - temperature_c: -70
+    color: "#702a91"
+  - temperature_c: -75
+    color: "#471b4e"
+  - temperature_c: -80
+    color: "#fff8ff"
