@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write   # нужно, чтобы отправлять кадры в ветку `frames`
 
 concurrency:
   group: irvis-superhd-worker
@@ -32,14 +32,33 @@ jobs:
           python -m pip install --upgrade pip wheel
           python -m pip install -r requirements.txt
 
+      - name: Fetch previous frames (branch `frames`)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf out
+          git clone --quiet --depth 1 --branch frames \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" out \
+            || mkdir -p out
+          rm -rf out/.git
+
       - name: Download, render and publish latest SEVIRI frame
         env:
           EUMETSAT_USER: ${{ secrets.EUMETSAT_USER }}
           EUMETSAT_PASS: ${{ secrets.EUMETSAT_PASS }}
-          S3_ENDPOINT: ${{ secrets.S3_ENDPOINT }}
-          S3_REGION: ${{ secrets.S3_REGION }}
-          S3_ACCESS_KEY: ${{ secrets.S3_ACCESS_KEY }}
-          S3_SECRET_KEY: ${{ secrets.S3_SECRET_KEY }}
-          S3_BUCKET: ${{ secrets.S3_BUCKET }}
+          OUTPUT_DIR: out
           LOG_LEVEL: INFO
         run: python process.py
+
+      - name: Push frames to branch `frames`
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd out
+          git init -q -b frames
+          git config user.name "irvis-worker"
+          git config user.email "irvis-worker@users.noreply.github.com"
+          git add -A
+          git commit -q -m "IR+VIS frames $(date -u +%Y-%m-%dT%H:%MZ)"
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push -q --force origin frames
