@@ -59,3 +59,14 @@ GitHub Actions запускает workflow каждые 15 минут и вру�
 - `process.py` — скачивание, калибровка, композиция, проекция, загрузка и retention.
 - `config/irvis_palette.yaml` — единый список температурных stop-цветов.
 - `.github/workflows/satellite.yml` — автоматизация каждые 15 минут.
+
+
+## Режим GitHub (без Supabase)
+
+Если домены `*.supabase.co` недоступны серверу сайта, воркер публикует кадры в ветку `frames` этого же репозитория:
+`OUTPUT_DIR=out` включает режим «папка» (S3-секреты не нужны), workflow забирает прошлые кадры из ветки, дописывает новый и
+force-пушит ветку одним коммитом (история не растёт). Структура ветки: `manifest.json` и `frames/irvis_YYYYMMDDTHHMMZ.png`.
+
+Сайт читает их через свой прокси `/irvis/...`; на сервере сайта задаётся переменная
+`IRVIS_UPSTREAM=https://raw.githubusercontent.com/<ПОЛЬЗОВАТЕЛЬ>/meteoraradar-worker/frames`.
+Репозиторий должен быть публичным. raw.githubusercontent.com кеширует файлы до ~5 минут.

@@ -466,6 +466,63 @@ def update_manifest(client: Any, bucket: str, endpoint: str, extent: list[float]
     LOG.info("Updated %s with %d frames", MANIFEST_KEY, len(frames))
 
 
+def local_publish(out_dir: Path, png: Path | None, is_day: bool, extent: list[float], width: int, height: int, now: datetime) -> None:
+    """Публикация в локальную папку (OUTPUT_DIR): кладёт кадр, чистит старые и пишет manifest.json.
+    Workflow затем отправляет папку в ветку `frames` этого репозитория, а сайт читает её с
+    raw.githubusercontent.com (когда домены Supabase недоступны)."""
+    frames_dir = out_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = out_dir / "manifest.json"
+    modes: dict[str, str] = {}
+    if manifest_path.exists():
+        try:
+            for item in json.loads(manifest_path.read_text(encoding="utf-8")).get("frames", []):
+                if item.get("mode") in ("day", "night"):
+                    modes[item["file"]] = item["mode"]
+        except Exception as exc:  # повреждённый старый манифест не должен ломать публикацию
+            LOG.warning("Could not read previous manifest: %s", exc)
+    if png is not None:
+        shutil.copy2(png, frames_dir / png.name)
+        modes[f"frames/{png.name}"] = "day" if is_day else "night"
+
+    retention_cutoff = now - timedelta(minutes=FRAME_RETENTION_MINUTES)
+    window_cutoff = now - timedelta(minutes=MANIFEST_WINDOW_MINUTES)
+    frames: list[dict[str, Any]] = []
+    for file in sorted(frames_dir.glob("irvis_*.png")):
+        scan_time = frame_time_from_key(file.name)
+        if scan_time is None:
+            continue
+        if scan_time < retention_cutoff:
+            file.unlink()
+            modes.pop(f"frames/{file.name}", None)
+            continue
+        if scan_time < window_cutoff:
+            continue
+        rel = f"frames/{file.name}"
+        frame: dict[str, Any] = {
+            "file": rel,
+            "time": scan_time.isoformat().replace("+00:00", "Z"),
+            "timestamp": int(scan_time.timestamp()),
+        }
+        if modes.get(rel) in ("day", "night"):
+            frame["mode"] = modes[rel]
+        frames.append(frame)
+    frames.sort(key=lambda frame: frame["timestamp"])
+    manifest: dict[str, Any] = {
+        "product": COLLECTION_ID,
+        "updated_at": now.isoformat().replace("+00:00", "Z"),
+        "projection": "EPSG:3857",
+        "bounds": REGION,
+        "extent_3857": extent,
+        "width": width,
+        "height": height,
+        "frames": frames,
+        "frame_count": len(frames),
+    }
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    LOG.info("Updated %s with %d frames", manifest_path, len(frames))
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--palette", default="config/irvis_palette.yaml", help="Path to the custom IR LUT YAML")
@@ -479,7 +536,12 @@ def main() -> int:
     palette = load_palette(Path(args.palette))
     user = env_required("EUMETSAT_USER")
     password = env_required("EUMETSAT_PASS")
-    client, bucket, endpoint = make_s3_client()
+    out_env = os.getenv("OUTPUT_DIR", "").strip()
+    out_dir = Path(out_env) if out_env else None
+    if out_dir is None:
+        client, bucket, endpoint = make_s3_client()
+    else:
+        client = bucket = endpoint = None  # режим «папка»: S3 не нужен
 
     now = utc_now()
     area, extent, width, height = web_mercator_area()
@@ -491,17 +553,23 @@ def main() -> int:
             # Keep the public manifest and retention window healthy even when
             # EUMETSAT has not published a sufficiently fresh scan this run.
             LOG.warning("No fresh scan to publish: %s", exc)
-            cleanup_old_frames(client, bucket, utc_now())
-            update_manifest(client, bucket, endpoint, extent, width, height, utc_now())
+            if out_dir is not None:
+                local_publish(out_dir, None, False, extent, width, height, utc_now())
+            else:
+                cleanup_old_frames(client, bucket, utc_now())
+                update_manifest(client, bucket, endpoint, extent, width, height, utc_now())
             return 0
         native_file = download_native_file(product, workdir)
         frame_stamp = scan_time.strftime("%Y%m%dT%H%MZ")
         local_png = workdir / f"irvis_{frame_stamp}.png"
         extent, width, height, is_day = render_scan(native_file, scan_time, palette, local_png)
         object_key = f"{FRAME_PREFIX}{local_png.name}"
-        upload_frame(client, bucket, object_key, local_png, scan_time, is_day)
-        cleanup_old_frames(client, bucket, utc_now())
-        update_manifest(client, bucket, endpoint, extent, width, height, utc_now())
+        if out_dir is not None:
+            local_publish(out_dir, local_png, is_day, extent, width, height, utc_now())
+        else:
+            upload_frame(client, bucket, object_key, local_png, scan_time, is_day)
+            cleanup_old_frames(client, bucket, utc_now())
+            update_manifest(client, bucket, endpoint, extent, width, height, utc_now())
         LOG.info("Published %s (%s mode)", object_key, "day" if is_day else "night")
         if args.keep_workdir:
             keep = Path("artifacts")
