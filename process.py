@@ -35,7 +35,7 @@ import yaml
 from PIL import Image
 from pyproj import CRS, Transformer
 from pyresample.geometry import AreaDefinition
-from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter, map_coordinates
 from satpy import Scene
 from botocore.config import Config
 
@@ -318,6 +318,36 @@ def temp_grid_path(frame: Path) -> Path:
     return frame.with_name(frame.stem + "_t.png")
 
 
+def sample_to_grid(data: Any, extent: list[float], width: int, height: int) -> np.ndarray:
+    """Билинейная выборка на сетку карты. Из файла читается только нужный кусок снимка."""
+    area = data.attrs["area"]
+    parts = getattr(area, "defs", None) or [area]  # HRV полного диска состоит из двух окон
+    min_x, min_y, max_x, max_y = extent
+    xs = min_x + (np.arange(width) + 0.5) * (max_x - min_x) / width
+    ys = max_y - (np.arange(height) + 0.5) * (max_y - min_y) / height
+    out = np.full((height, width), np.nan, dtype=np.float32)
+    first_row = 0
+    for part in parts:
+        rows_n, cols_n = part.shape
+        to_sat = Transformer.from_crs("EPSG:3857", part.crs, always_xy=True)
+        x0, y0, x1, y1 = part.area_extent
+        for top in range(0, height, 512):  # полосами, чтобы не расходовать память
+            gx, gy = np.meshgrid(xs, ys[top:top + 512])
+            px, py = to_sat.transform(gx, gy)
+            col = ((px - x0) / (x1 - x0) * cols_n - 0.5).astype(np.float32)
+            row = ((y1 - py) / (y1 - y0) * rows_n - 0.5).astype(np.float32)
+            inside = (col >= 0) & (col <= cols_n - 1) & (row >= 0) & (row <= rows_n - 1)
+            if not inside.any():
+                continue
+            c, r = col[inside], row[inside]
+            c0, c1 = int(c.min()), min(int(c.max()) + 2, cols_n)
+            r0, r1 = int(r.min()), min(int(r.max()) + 2, rows_n)
+            block = np.asarray(data[first_row + r0:first_row + r1, c0:c1].values, dtype=np.float32)
+            out[top:top + 512][inside] = map_coordinates(block, [r - r0, c - c0], order=1, mode="nearest")
+        first_row += rows_n
+    return out
+
+
 def render_scan(native_file: Path, scan_time: datetime, palette: list[tuple[float, tuple[int, int, int]]], output: Path) -> tuple[list[float], int, int, bool]:
     is_day = region_is_day(scan_time)
     area, extent, width, height = web_mercator_area()
@@ -326,16 +356,11 @@ def render_scan(native_file: Path, scan_time: datetime, palette: list[tuple[floa
     scene = Scene(
         filenames=[str(native_file)],
         reader="seviri_l1b_native",
-        reader_kwargs={"fill_disk": True},
     )
     channels = ["IR_108"] + (["HRV"] if is_day else [])
     scene.load(channels, upper_right_corner="NE")
-    # Crop in geographic coordinates before reprojection to limit HRV memory use.
-    scene = scene.crop(ll_bbox=(REGION["west"], REGION["south"], REGION["east"], REGION["north"]))
-    projected = scene.resample(area, resampler="bilinear")
-
-    bt = np.asarray(projected["IR_108"].values, dtype=np.float32)
-    hrv = np.asarray(projected["HRV"].values, dtype=np.float32) if is_day else None
+    bt = sample_to_grid(scene["IR_108"], extent, width, height)
+    hrv = sample_to_grid(scene["HRV"], extent, width, height) if is_day else None
     if bt.ndim != 2 or bt.shape != (height, width):
         raise RuntimeError(f"Unexpected IR_108 shape after resampling: {bt.shape}; expected {(height, width)}")
     if hrv is not None and hrv.shape != bt.shape:
