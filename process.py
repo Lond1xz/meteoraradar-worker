@@ -42,12 +42,13 @@ from botocore.config import Config
 LOG = logging.getLogger("irvis-worker")
 COLLECTION_ID = "EO:EUM:DAT:MSG:HRSEVIRI"  # полный диск, раз в 15 минут (запасной)
 RSS_COLLECTION_ID = "EO:EUM:DAT:MSG:MSG15-RSS"  # Rapid Scan, раз в 5 минут
-STYLE = 2  # увеличить при смене раскраски: старые кадры пересоберутся
+STYLE = 3  # увеличить при смене раскраски: старые кадры пересоберутся
 HISTORY_MINUTES = 60
 STEP_MINUTES = 10
 TIME_BUDGET_S = 22 * 60
 REGION = {"west": 21.0, "south": 43.0, "east": 55.0, "north": 62.0}
-OUTPUT_RESOLUTION_M = 1500
+OUTPUT_RESOLUTION_M = 1000
+TEMP_STEP_PX = 4  # сетка температур для клика: 4 км, IR всё равно грубее
 S3_PREFIX = "irvis"
 MANIFEST_KEY = f"{S3_PREFIX}/manifest.json"
 FRAME_PREFIX = f"{S3_PREFIX}/frames/"
@@ -87,8 +88,8 @@ def load_palette(path: Path) -> list[tuple[float, tuple[int, int, int]]]:
         rgb = tuple(int(colour[i:i + 2], 16) for i in (0, 2, 4))
         palette.append((temp, rgb))
     palette.sort(key=lambda item: item[0], reverse=True)
-    if palette[0][0] != -20.0 or palette[-1][0] != -100.0:
-        raise ValueError("The palette must start at -20°C and end at -100°C")
+    if palette[0][0] != -20.0 or palette[-1][0] != -80.0:
+        raise ValueError("The palette must start at -20°C and end at -80°C")
     return palette
 
 
@@ -155,19 +156,20 @@ def make_composite(
     bt_f = np.where(valid, bt_c, 10.0).astype(np.float32)
 
     # Подсветка с северо-запада по «высоте» облаков.
-    gy, gx = np.gradient(gaussian_filter(bt_f, sigma=1.2))
-    relief = np.clip(-(gx + gy) * 0.11, -0.22, 0.14)
+    gy, gx = np.gradient(gaussian_filter(bt_f, sigma=1.8))
+    relief = np.clip(-(gx + gy) * 0.17, -0.22, 0.14)
 
     if is_day and hrv is not None:
         vis = normalise_hrv_reflectance(np.nan_to_num(hrv, nan=0.0))
         # Зимой солнце низко: растягиваем яркость по самым светлым облакам.
         top = float(np.clip(np.percentile(vis[::4, ::4], 99), 25.0, 70.0))
         norm = np.clip((vis - 2.0) / (top - 2.0), 0.0, 1.0)
-        detail = norm - gaussian_filter(norm, sigma=4.0)
+        detail = norm - gaussian_filter(norm, sigma=6.0)
+        detail = detail + (norm - gaussian_filter(norm, sigma=1.5)) * 0.8  # мелкая фактура HRV
         gray = np.clip(norm ** 0.85 + detail * 0.9, 0.0, 1.0) * 235.0 + 10.0
         alpha = estimate_cloud_alpha(np.clip(vis * 64.0 / top, 0.0, 100.0), bt_kelvin) * 0.97
     else:
-        detail = (gaussian_filter(bt_f, sigma=4.0) - bt_f) / 14.0
+        detail = (gaussian_filter(bt_f, sigma=6.0) - bt_f) / 14.0
         gray = np.clip((10.0 - bt_f) / 55.0 + detail * 0.8 + relief * 0.6, 0.0, 1.0) * 215.0 + 25.0
         alpha = np.clip((-8.0 - bt_f) / 12.0, 0.0, 1.0) * 0.9
 
@@ -312,6 +314,10 @@ def download_native_file(product: Any, workdir: Path) -> Path:
 
 
 
+def temp_grid_path(frame: Path) -> Path:
+    return frame.with_name(frame.stem + "_t.png")
+
+
 def render_scan(native_file: Path, scan_time: datetime, palette: list[tuple[float, tuple[int, int, int]]], output: Path) -> tuple[list[float], int, int, bool]:
     is_day = region_is_day(scan_time)
     area, extent, width, height = web_mercator_area()
@@ -336,7 +342,11 @@ def render_scan(native_file: Path, scan_time: datetime, palette: list[tuple[floa
         raise RuntimeError(f"HRV and IR_108 grids do not match: {hrv.shape} vs {bt.shape}")
 
     rgba = make_composite(hrv, bt, is_day, palette)
-    Image.fromarray(rgba, mode="RGBA").save(output, format="PNG", optimize=True)
+    Image.fromarray(rgba, mode="RGBA").save(output, format="WEBP", quality=92, method=4)
+    # Серый PNG: значение = °C + 120, 0 = нет данных.
+    sample = bt[::TEMP_STEP_PX, ::TEMP_STEP_PX] - 273.15
+    coded = np.where(np.isfinite(sample), np.clip(np.rint(sample) + 120, 1, 255), 0)
+    Image.fromarray(coded.astype(np.uint8), mode="L").save(temp_grid_path(output), optimize=True)
     LOG.info("Saved %s (%.1f MiB)", output, output.stat().st_size / (1024 * 1024))
     return extent, width, height, is_day
 
@@ -375,7 +385,7 @@ def public_base_from_endpoint(endpoint: str, bucket: str) -> str | None:
 
 def frame_time_from_key(key: str) -> datetime | None:
     name = Path(key).name
-    match = re.fullmatch(r"irvis_(\d{8}T\d{4}Z)\.png", name)
+    match = re.fullmatch(r"irvis_(\d{8}T\d{4}Z)\.webp", name)
     if not match:
         return None
     try:
@@ -390,7 +400,7 @@ def upload_frame(client: Any, bucket: str, key: str, local_file: Path, scan_time
             Bucket=bucket,
             Key=key,
             Body=stream,
-            ContentType="image/png",
+            ContentType="image/webp",
             CacheControl="public, max-age=3600, immutable",
             Metadata={"scan-time": as_utc(scan_time).isoformat(), "mode": "day" if is_day else "night"},
         )
@@ -420,6 +430,8 @@ def update_manifest(client: Any, bucket: str, endpoint: str, extent: list[float]
         for item in page.get("Contents", []):
             key = item["Key"]
             scan_time = frame_time_from_key(key)
+            if not key.endswith(".webp"):
+                continue
             if scan_time is None:
                 # LastModified keeps older frames discoverable if the key format changes.
                 modified = item.get("LastModified")
@@ -473,13 +485,15 @@ def local_publish(out_dir: Path, png: Path | None, is_day: bool, extent: list[fl
     known = read_local_frames(out_dir)
     if png is not None:
         shutil.copy2(png, frames_dir / png.name)
+        shutil.copy2(temp_grid_path(png), frames_dir / temp_grid_path(png).name)
         known[f"frames/{png.name}"] = "day" if is_day else "night"
-    times = {f"frames/{f.name}": frame_time_from_key(f.name) for f in frames_dir.glob("irvis_*.png")}
+    times = {f"frames/{f.name}": frame_time_from_key(f.name) for f in frames_dir.glob("irvis_*.webp")}
     newest = max((t for r, t in times.items() if t and r in known), default=now)
     frames: list[dict[str, Any]] = []
     for rel, scan_time in sorted(times.items()):
         if scan_time is None or rel not in known or scan_time < newest - timedelta(minutes=MANIFEST_WINDOW_MINUTES):
             (out_dir / rel).unlink()
+            temp_grid_path(out_dir / rel).unlink(missing_ok=True)
             continue
         frames.append({
             "file": rel,
@@ -487,6 +501,11 @@ def local_publish(out_dir: Path, png: Path | None, is_day: bool, extent: list[fl
             "timestamp": int(scan_time.timestamp()),
             "mode": known[rel],
         })
+    keep = {f["file"] for f in frames}
+    keep |= {temp_grid_path(Path(f)).as_posix() for f in keep}
+    for file in frames_dir.glob("irvis_*"):
+        if f"frames/{file.name}" not in keep:
+            file.unlink()
     manifest: dict[str, Any] = {
         "style": STYLE,
         "updated_at": now.isoformat().replace("+00:00", "Z"),
@@ -548,7 +567,7 @@ def main() -> int:
         """Достраивает недостающие кадры, свежие первыми. Возвращает число доступных."""
         ok = 0
         for scan_time in sorted(slots, reverse=True):
-            name = f"irvis_{scan_time:%Y%m%dT%H%MZ}.png"
+            name = f"irvis_{scan_time:%Y%m%dT%H%MZ}.webp"
             if name in have:
                 ok += 1
                 continue
@@ -564,6 +583,8 @@ def main() -> int:
                         local_publish(out_dir, png, is_day, extent, width, height, utc_now())
                     else:
                         upload_frame(client, bucket, FRAME_PREFIX + name, png, scan_time, is_day)
+                        grid = temp_grid_path(png)
+                        client.upload_file(str(grid), bucket, FRAME_PREFIX + grid.name, ExtraArgs={"ContentType": "image/png"})
                 have.add(name)
                 ok += 1
             except Exception as exc:

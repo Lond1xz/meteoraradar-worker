@@ -14,7 +14,3 @@ stops:
   - {temperature_c: -70, color: "#f67f7f"}
   - {temperature_c: -74, color: "#bf7f7f"}
   - {temperature_c: -80, color: "#e57fcc"}
-  - {temperature_c: -85, color: "#ff88ff"}
-  - {temperature_c: -90, color: "#ffb2ff"}
-  - {temperature_c: -95, color: "#ffdcff"}
-  - {temperature_c: -100, color: "#ffffff"}
