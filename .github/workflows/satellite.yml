@@ -42,14 +42,6 @@ jobs:
             || mkdir -p out
           rm -rf out/.git
 
-      - name: Add swap memory
-        run: |
-          sudo fallocate -l 12G /mnt/irvis.swap
-          sudo chmod 600 /mnt/irvis.swap
-          sudo mkswap /mnt/irvis.swap
-          sudo swapon /mnt/irvis.swap
-          free -h
-
       - name: Download, render and publish latest SEVIRI frame
         env:
           EUMETSAT_USER: ${{ secrets.EUMETSAT_USER }}
