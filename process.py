@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,14 +40,19 @@ from satpy import Scene
 from botocore.config import Config
 
 LOG = logging.getLogger("irvis-worker")
-COLLECTION_ID = "EO:EUM:DAT:MSG:HRSEVIRI"
+COLLECTION_ID = "EO:EUM:DAT:MSG:HRSEVIRI"  # полный диск, раз в 15 минут (запасной)
+RSS_COLLECTION_ID = "EO:EUM:DAT:MSG:MSG15-RSS"  # Rapid Scan, раз в 5 минут
+STYLE = 2  # увеличить при смене раскраски: старые кадры пересоберутся
+HISTORY_MINUTES = 60
+STEP_MINUTES = 10
+TIME_BUDGET_S = 22 * 60
 REGION = {"west": 21.0, "south": 43.0, "east": 55.0, "north": 62.0}
 OUTPUT_RESOLUTION_M = 1500
 S3_PREFIX = "irvis"
 MANIFEST_KEY = f"{S3_PREFIX}/manifest.json"
 FRAME_PREFIX = f"{S3_PREFIX}/frames/"
-FRAME_RETENTION_MINUTES = 180
-MANIFEST_WINDOW_MINUTES = 150
+FRAME_RETENTION_MINUTES = 90
+MANIFEST_WINDOW_MINUTES = 65
 MAX_PRODUCT_AGE_MINUTES = 180
 
 
@@ -81,8 +87,8 @@ def load_palette(path: Path) -> list[tuple[float, tuple[int, int, int]]]:
         rgb = tuple(int(colour[i:i + 2], 16) for i in (0, 2, 4))
         palette.append((temp, rgb))
     palette.sort(key=lambda item: item[0], reverse=True)
-    if palette[0][0] != -20.0 or palette[-1][0] != -80.0:
-        raise ValueError("The palette must start at -20°C and end at -80°C")
+    if palette[0][0] != -20.0 or palette[-1][0] != -100.0:
+        raise ValueError("The palette must start at -20°C and end at -100°C")
     return palette
 
 
@@ -91,7 +97,7 @@ def palette_rgb(temp_c: np.ndarray, palette: list[tuple[float, tuple[int, int, i
     # np.interp expects ascending input temperatures.
     temps = np.asarray([p[0] for p in palette][::-1], dtype=np.float32)
     cols = np.asarray([p[1] for p in palette][::-1], dtype=np.float32)
-    safe = np.nan_to_num(temp_c, nan=-20.0, posinf=-20.0, neginf=-80.0)
+    safe = np.nan_to_num(temp_c, nan=-20.0, posinf=-20.0, neginf=-100.0)
     channels = [np.interp(safe, temps, cols[:, channel]) for channel in range(3)]
     return np.stack(channels, axis=-1).clip(0, 255).astype(np.uint8)
 
@@ -143,40 +149,38 @@ def make_composite(
     is_day: bool,
     palette: list[tuple[float, tuple[int, int, int]]],
 ) -> np.ndarray:
-    """Compose a transparent RGBA IR+VIS sandwich image."""
+    """Цвет = строго по легенде, структура облаков = яркость (рельеф поверх цвета)."""
     bt_c = np.asarray(bt_kelvin, dtype=np.float32) - 273.15
-    valid_ir = np.isfinite(bt_c) & (bt_c >= -110.0) & (bt_c <= 60.0)
-    cold_clouds = valid_ir & (bt_c <= -20.0)
-    ir_rgb = palette_rgb(bt_c, palette)
+    valid = np.isfinite(bt_c) & (bt_c >= -110.0) & (bt_c <= 60.0)
+    bt_f = np.where(valid, bt_c, 10.0).astype(np.float32)
+
+    # Подсветка с северо-запада по «высоте» облаков.
+    gy, gx = np.gradient(gaussian_filter(bt_f, sigma=1.2))
+    relief = np.clip(-(gx + gy) * 0.11, -0.22, 0.14)
 
     if is_day and hrv is not None:
-        vis = normalise_hrv_reflectance(hrv)
-        # HRV cloud relief is enhanced while keeping the background transparent.
-        valid_vis = np.isfinite(hrv)
-        vis_smooth = gaussian_filter(np.nan_to_num(vis, nan=0.0), sigma=5.0)
-        detail = vis - vis_smooth
-        enhanced = np.clip(vis + detail * 0.75, 0.0, 100.0)
-        gray = np.clip(((enhanced - 2.0) / 64.0), 0.0, 1.0) ** 0.78
-        gray = np.clip(gray * 235.0 + 10.0, 0, 255).astype(np.uint8)
-        gray_rgb = np.repeat(gray[..., None], 3, axis=-1)
+        vis = normalise_hrv_reflectance(np.nan_to_num(hrv, nan=0.0))
+        # Зимой солнце низко: растягиваем яркость по самым светлым облакам.
+        top = float(np.clip(np.percentile(vis[::4, ::4], 99), 25.0, 70.0))
+        norm = np.clip((vis - 2.0) / (top - 2.0), 0.0, 1.0)
+        detail = norm - gaussian_filter(norm, sigma=4.0)
+        gray = np.clip(norm ** 0.85 + detail * 0.9, 0.0, 1.0) * 235.0 + 10.0
+        alpha = estimate_cloud_alpha(np.clip(vis * 64.0 / top, 0.0, 100.0), bt_kelvin) * 0.97
+    else:
+        detail = (gaussian_filter(bt_f, sigma=4.0) - bt_f) / 14.0
+        gray = np.clip((10.0 - bt_f) / 55.0 + detail * 0.8 + relief * 0.6, 0.0, 1.0) * 215.0 + 25.0
+        alpha = np.clip((-8.0 - bt_f) / 12.0, 0.0, 1.0) * 0.9
 
-        cloud_alpha = estimate_cloud_alpha(vis, bt_kelvin)
-        cloud_alpha *= valid_vis.astype(np.float32)
-        # Blend the thermal hue into HRV only below -20°C.  The 32% grey
-        # contribution retains anvils, towers and visible-channel texture.
-        cold_mix = np.where(cold_clouds, 0.82, 0.0).astype(np.float32)[..., None]
-        rgb = (gray_rgb.astype(np.float32) * (1.0 - cold_mix) +
-               (ir_rgb.astype(np.float32) * 0.68 + gray_rgb.astype(np.float32) * 0.32) * cold_mix)
-        rgba = np.zeros((*bt_c.shape, 4), dtype=np.uint8)
-        rgba[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
-        rgba[..., 3] = np.clip(cloud_alpha * 242.0, 0, 255).astype(np.uint8)
-        # No IR colour is painted for temperatures warmer than -20°C.
-        return rgba
+    # Тени и гребни меняют только яркость, оттенок остаётся как в легенде.
+    shade = np.clip(1.0 + relief + detail * 1.3, 0.62, 1.10)[..., None]
+    mix = (np.clip((-20.0 - bt_f) / 6.0, 0.0, 1.0) * 0.92)[..., None]
+    color = palette_rgb(bt_f, palette).astype(np.float32) * shade
+    rgb = gray[..., None] * (1.0 - mix) + color * mix
+    alpha = np.maximum(alpha, mix[..., 0] * 1.02) * valid
 
-    # Night: only cold-top IR colouring on a transparent background.
     rgba = np.zeros((*bt_c.shape, 4), dtype=np.uint8)
-    rgba[..., :3] = ir_rgb
-    rgba[..., 3] = np.where(cold_clouds, 238, 0).astype(np.uint8)
+    rgba[..., :3] = np.clip(rgb, 0, 255).astype(np.uint8)
+    rgba[..., 3] = np.clip(alpha * 250.0, 0, 250).astype(np.uint8)
     return rgba
 
 
@@ -243,35 +247,31 @@ def product_sensing_time(product: Any) -> datetime | None:
     return None
 
 
-def find_latest_product(user: str, password: str) -> tuple[Any, datetime]:
-    token = eumdac.AccessToken((user, password))
-    datastore = eumdac.DataStore(token)
-    collection = datastore.get_collection(COLLECTION_ID)
+def nominal_time(value: datetime) -> datetime:
+    value = value + timedelta(seconds=90)
+    return value.replace(minute=value.minute - value.minute % 5, second=0, microsecond=0)
+
+
+def find_products(datastore: Any, collection_id: str, step: int | None) -> dict[datetime, Any]:
+    """Снимки за последний час от самого свежего доступного: {время: product}."""
     now = utc_now()
-    products = list(collection.search(
+    found = datastore.get_collection(collection_id).search(
         dtstart=(now - timedelta(hours=4)).replace(tzinfo=None),
         dtend=now.replace(tzinfo=None),
-    ))
-    candidates = [(product, product_sensing_time(product)) for product in products]
-    candidates = [(product, scan_time) for product, scan_time in candidates if scan_time]
-    if not candidates:
-        raise RuntimeError("EUMETSAT returned no HRSEVIRI products with a sensing time in the last 4 hours")
-
-    candidates.sort(key=lambda pair: pair[1], reverse=True)
-
-    for product, scan_time in candidates:
-        age_minutes = (now - scan_time).total_seconds() / 60.0
-        if age_minutes > MAX_PRODUCT_AGE_MINUTES:
+    )
+    slots: dict[datetime, Any] = {}
+    for product in found:
+        sensed = product_sensing_time(product)
+        if not sensed:
             continue
-        try:
-            with product.open() as test_stream:
-                test_stream.read(16)
-            LOG.info("Selected accessible product %s; sensing start %s (age %.1f min)", product, scan_time.isoformat(), age_minutes)
-            return product, scan_time
-        except Exception as exc:
-            LOG.warning("Product %s (age %.1f min) not accessible yet (%s), trying older scan...", product, age_minutes, exc)
-
-    raise RuntimeError("No accessible HRSEVIRI scan found within the last 3 hours")
+        slot = nominal_time(sensed)
+        if (step and slot.minute % step) or (now - slot).total_seconds() > MAX_PRODUCT_AGE_MINUTES * 60:
+            continue
+        slots[slot] = product
+    if not slots:
+        return {}
+    start = max(slots) - timedelta(minutes=HISTORY_MINUTES)
+    return {t: p for t, p in slots.items() if t >= start}
 
 
 def download_native_file(product: Any, workdir: Path) -> Path:
@@ -467,49 +467,28 @@ def update_manifest(client: Any, bucket: str, endpoint: str, extent: list[float]
 
 
 def local_publish(out_dir: Path, png: Path | None, is_day: bool, extent: list[float], width: int, height: int, now: datetime) -> None:
-    """Публикация в локальную папку (OUTPUT_DIR): кладёт кадр, чистит старые и пишет manifest.json.
-    Workflow затем отправляет папку в ветку `frames` этого репозитория, а сайт читает её с
-    raw.githubusercontent.com (когда домены Supabase недоступны)."""
+    """Кладёт кадр в OUTPUT_DIR, оставляет последний час и пишет manifest.json."""
     frames_dir = out_dir / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = out_dir / "manifest.json"
-    modes: dict[str, str] = {}
-    if manifest_path.exists():
-        try:
-            for item in json.loads(manifest_path.read_text(encoding="utf-8")).get("frames", []):
-                if item.get("mode") in ("day", "night"):
-                    modes[item["file"]] = item["mode"]
-        except Exception as exc:  # повреждённый старый манифест не должен ломать публикацию
-            LOG.warning("Could not read previous manifest: %s", exc)
+    known = read_local_frames(out_dir)
     if png is not None:
         shutil.copy2(png, frames_dir / png.name)
-        modes[f"frames/{png.name}"] = "day" if is_day else "night"
-
-    retention_cutoff = now - timedelta(minutes=FRAME_RETENTION_MINUTES)
-    window_cutoff = now - timedelta(minutes=MANIFEST_WINDOW_MINUTES)
+        known[f"frames/{png.name}"] = "day" if is_day else "night"
+    times = {f"frames/{f.name}": frame_time_from_key(f.name) for f in frames_dir.glob("irvis_*.png")}
+    newest = max((t for r, t in times.items() if t and r in known), default=now)
     frames: list[dict[str, Any]] = []
-    for file in sorted(frames_dir.glob("irvis_*.png")):
-        scan_time = frame_time_from_key(file.name)
-        if scan_time is None:
+    for rel, scan_time in sorted(times.items()):
+        if scan_time is None or rel not in known or scan_time < newest - timedelta(minutes=MANIFEST_WINDOW_MINUTES):
+            (out_dir / rel).unlink()
             continue
-        if scan_time < retention_cutoff:
-            file.unlink()
-            modes.pop(f"frames/{file.name}", None)
-            continue
-        if scan_time < window_cutoff:
-            continue
-        rel = f"frames/{file.name}"
-        frame: dict[str, Any] = {
+        frames.append({
             "file": rel,
             "time": scan_time.isoformat().replace("+00:00", "Z"),
             "timestamp": int(scan_time.timestamp()),
-        }
-        if modes.get(rel) in ("day", "night"):
-            frame["mode"] = modes[rel]
-        frames.append(frame)
-    frames.sort(key=lambda frame: frame["timestamp"])
+            "mode": known[rel],
+        })
     manifest: dict[str, Any] = {
-        "product": COLLECTION_ID,
+        "style": STYLE,
         "updated_at": now.isoformat().replace("+00:00", "Z"),
         "projection": "EPSG:3857",
         "bounds": REGION,
@@ -519,8 +498,20 @@ def local_publish(out_dir: Path, png: Path | None, is_day: bool, extent: list[fl
         "frames": frames,
         "frame_count": len(frames),
     }
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    LOG.info("Updated %s with %d frames", manifest_path, len(frames))
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":")), encoding="utf-8")
+    LOG.info("Manifest: %d frames", len(frames))
+
+
+def read_local_frames(out_dir: Path) -> dict[str, str]:
+    """Уже готовые кадры в текущей раскраске: {файл: day/night}."""
+    try:
+        data = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        if data.get("style") != STYLE:
+            return {}
+        return {f["file"]: f.get("mode", "day") for f in data["frames"] if (out_dir / f["file"]).is_file()}
+    except Exception as exc:
+        LOG.warning("No usable previous manifest: %s", exc)
+        return {}
 
 
 def parse_args() -> argparse.Namespace:
@@ -543,39 +534,60 @@ def main() -> int:
     else:
         client = bucket = endpoint = None  # режим «папка»: S3 не нужен
 
-    now = utc_now()
     area, extent, width, height = web_mercator_area()
-    with tempfile.TemporaryDirectory(prefix="irvis-worker-") as temp_dir:
-        workdir = Path(temp_dir)
-        try:
-            product, scan_time = find_latest_product(user, password)
-        except RuntimeError as exc:
-            # Keep the public manifest and retention window healthy even when
-            # EUMETSAT has not published a sufficiently fresh scan this run.
-            LOG.warning("No fresh scan to publish: %s", exc)
-            if out_dir is not None:
-                local_publish(out_dir, None, False, extent, width, height, utc_now())
-            else:
-                cleanup_old_frames(client, bucket, utc_now())
-                update_manifest(client, bucket, endpoint, extent, width, height, utc_now())
-            return 0
-        native_file = download_native_file(product, workdir)
-        frame_stamp = scan_time.strftime("%Y%m%dT%H%MZ")
-        local_png = workdir / f"irvis_{frame_stamp}.png"
-        extent, width, height, is_day = render_scan(native_file, scan_time, palette, local_png)
-        object_key = f"{FRAME_PREFIX}{local_png.name}"
-        if out_dir is not None:
-            local_publish(out_dir, local_png, is_day, extent, width, height, utc_now())
-        else:
-            upload_frame(client, bucket, object_key, local_png, scan_time, is_day)
-            cleanup_old_frames(client, bucket, utc_now())
-            update_manifest(client, bucket, endpoint, extent, width, height, utc_now())
-        LOG.info("Published %s (%s mode)", object_key, "day" if is_day else "night")
-        if args.keep_workdir:
-            keep = Path("artifacts")
-            keep.mkdir(exist_ok=True)
-            shutil.copy2(native_file, keep / native_file.name)
-            shutil.copy2(local_png, keep / local_png.name)
+    datastore = eumdac.DataStore(eumdac.AccessToken((user, password)))
+    started = time.monotonic()
+    have: set[str] = set()
+    if out_dir is not None:
+        have = {Path(name).name for name in read_local_frames(out_dir)}
+    else:
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=FRAME_PREFIX):
+            have.update(Path(item["Key"]).name for item in page.get("Contents", []))
+
+    def process(slots: dict[datetime, Any]) -> int:
+        """Достраивает недостающие кадры, свежие первыми. Возвращает число доступных."""
+        ok = 0
+        for scan_time in sorted(slots, reverse=True):
+            name = f"irvis_{scan_time:%Y%m%dT%H%MZ}.png"
+            if name in have:
+                ok += 1
+                continue
+            if time.monotonic() - started > TIME_BUDGET_S:
+                break
+            try:
+                with tempfile.TemporaryDirectory(prefix="irvis-") as temp_dir:
+                    workdir = Path(temp_dir)
+                    native = download_native_file(slots[scan_time], workdir)
+                    png = workdir / name
+                    _, _, _, is_day = render_scan(native, scan_time, palette, png)
+                    if out_dir is not None:
+                        local_publish(out_dir, png, is_day, extent, width, height, utc_now())
+                    else:
+                        upload_frame(client, bucket, FRAME_PREFIX + name, png, scan_time, is_day)
+                have.add(name)
+                ok += 1
+            except Exception as exc:
+                LOG.warning("Scan %s failed: %s", scan_time, exc)
+                if ok == 0:
+                    break  # источник, похоже, недоступен: переходим к запасному
+        return ok
+
+    try:
+        rss = find_products(datastore, RSS_COLLECTION_ID, STEP_MINUTES)
+    except Exception as exc:
+        LOG.warning("Rapid Scan unavailable: %s", exc)
+        rss = {}
+    rss_ok = process(rss)
+    # Rapid Scan на паузе или нет доступа: берём полный диск (шаг 15 минут).
+    stale = not rss or (utc_now() - max(rss)).total_seconds() > 45 * 60
+    if not rss_ok or stale:
+        process(find_products(datastore, COLLECTION_ID, None))
+
+    if out_dir is not None:
+        local_publish(out_dir, None, False, extent, width, height, utc_now())
+    else:
+        cleanup_old_frames(client, bucket, utc_now())
+        update_manifest(client, bucket, endpoint, extent, width, height, utc_now())
     return 0
 
 
